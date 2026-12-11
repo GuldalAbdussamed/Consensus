@@ -257,11 +257,11 @@ def _gaps_from_speech(speech: list[tuple[float, float]],
 
 
 def _split_long_gap(start: float, end: float, max_chunk: float) -> list[tuple[float, float]]:
-    """Uzun boşluğu chunk'lara böl."""
+    """Uzun boşluğu chunk'lara böl (float taşmalarına karşı 50ms tolerans)."""
     duration = end - start
-    if duration <= max_chunk:
+    if duration <= max_chunk + 0.05:
         return [(start, end)]
-    n = int(np.ceil(duration / max_chunk))
+    n = int(np.ceil((duration - 0.05) / max_chunk))
     step = duration / n
     return [(start + step * i, start + step * (i + 1)) for i in range(n)]
 
@@ -295,6 +295,7 @@ async def run(
     # Daha önce GapItem üretilmiş boşlukları tekrar üretme
     # (audio buffer kayarken aynı boşluğu yeniden görebiliriz)
     emitted_gaps: list[tuple[float, float]] = []
+    last_emitted_end: float = 0.0
 
     audio_done = False
     frame_done = False
@@ -308,28 +309,6 @@ async def run(
 
     # İlk betimleme bayrağı — galeri boş olduğu sürece is_first=True
     while not stop_event.is_set() or not audio_q_lookahead.empty() or not frame_queue.empty():
-        # === Audio queue'dan al (birikmiş her şeyi çek) ===
-        any_audio = False
-        while True:
-            # Batch modda audio tam hızda akar, frame'ler geriden gelir. Realtime'daki
-            # gibi frame'lerin en fazla look-ahead kadar önüne geç; yoksa boşluk
-            # bulunduğunda frame'i henüz gelmemiş olur ve boşluk kaybolur.
-            if (not realtime and not frame_done
-                    and audio_time > frame_time + config.AUDIO_LOOKAHEAD_SEC):
-                break
-            try:
-                audio_item = audio_q_lookahead.get_nowait()
-                any_audio = True
-                if isinstance(audio_item, StreamEnded):
-                    audio_done = True
-                    log.info("Audio lookahead bitti")
-                else:
-                    await audio_buf.append(audio_item)
-                    audio_time = audio_item.video_time_end
-                    chunks_since_vad += 1
-            except asyncio.QueueEmpty:
-                break
-
         # === Frame queue'dan al (birikmiş her şeyi çek) ===
         any_frame = False
         while True:
@@ -342,6 +321,27 @@ async def run(
                 else:
                     await frame_hist.add(f_item)
                     frame_time = f_item.video_time
+            except asyncio.QueueEmpty:
+                break
+
+        # === Audio queue'dan al (birikmiş her şeyi çek) ===
+        any_audio = False
+        while True:
+            # Batch modda tüm dosya elimizde: audio'nun frame'lerin önüne geçmesine gerek yok.
+            # (2sn look-ahead bırakılınca 5sn'lik sessiz pencerede center+0.5 = win_end-2.00
+            # olup latest_frame = win_end-2.06'yı 60ms aşıyor ve tüm boşluklar düşüyordu.)
+            if not realtime and not frame_done and audio_time > frame_time:
+                break
+            try:
+                audio_item = audio_q_lookahead.get_nowait()
+                any_audio = True
+                if isinstance(audio_item, StreamEnded):
+                    audio_done = True
+                    log.info("Audio lookahead bitti")
+                else:
+                    await audio_buf.append(audio_item)
+                    audio_time = audio_item.video_time_end
+                    chunks_since_vad += 1
             except asyncio.QueueEmpty:
                 break
 
@@ -370,13 +370,18 @@ async def run(
                     speech = await loop.run_in_executor(
                         None, _detect_speech_segments, audio_arr, config.AUDIO_SAMPLE_RATE,
                     )
-                    # Mutlak (video) zamana çevir
+                    # Mutlak (video) zamana çevir; daha önce işlenmiş zamanın öncesine sarkma
                     speech_abs = [(s + win_start, e + win_start) for s, e in speech]
-                    raw_gaps = _gaps_from_speech(speech_abs, win_start, win_end,
+                    effective_start = max(win_start, last_emitted_end)
+                    raw_gaps = _gaps_from_speech(speech_abs, effective_start, win_end,
                                                   config.MIN_GAP_SEC)
-                    # Uzun boşlukları parçala
+                    # Uzun boşlukları parçala; pencerenin sağ ucunda hâlâ açık (büyümekte olan)
+                    # kısa boşlukları tam MAX_GAP_CHUNK_SEC dolana veya konuşma bitirene kadar beklet
                     all_gaps = []
                     for gs, ge in raw_gaps:
+                        is_open_at_end = ge >= win_end - 0.15
+                        if is_open_at_end and (ge - gs) < config.MAX_GAP_CHUNK_SEC - 0.05:
+                            continue
                         all_gaps.extend(_split_long_gap(gs, ge, config.MAX_GAP_CHUNK_SEC))
 
                     log.debug("VAD tarama: pencere=[%.2f-%.2f], %d konuşma, %d ham boşluk, %d chunk",
@@ -391,9 +396,9 @@ async def run(
                     # Daha önce emit edilmiş mi?
                     for gs, ge in candidate_gaps:
                         gap_dur = ge - gs
-                        # Overlap kontrolü: %50'den fazla kesişim varsa atla
+                        # Overlap kontrolü: daha önceki boşlukla kesişmesin
                         already = any(
-                            max(0, min(ge, eg[1]) - max(gs, eg[0])) > gap_dur * 0.5
+                            max(0, min(ge, eg[1]) - max(gs, eg[0])) > 0.1
                             for eg in emitted_gaps
                         )
                         if already:
@@ -402,10 +407,11 @@ async def run(
                         center = (gs + ge) / 2
                         available = ge - gs
 
-                        # Frame penceresi yeterli mi?
+                        # Frame penceresi yeterli mi? (realtime'da chunk adımı için 150ms tolerans)
                         latest_video_time = await frame_hist.latest_video_time()
                         max_offset = max(config.FRAME_WINDOW_OFFSETS)
-                        if center + max_offset > latest_video_time:
+                        tol = 0.15 if realtime else 0.0
+                        if center + max_offset > latest_video_time + tol:
                             continue
 
                         frames = await frame_hist.get_window(center, config.FRAME_WINDOW_OFFSETS)
@@ -419,6 +425,7 @@ async def run(
                             log.info("Bilinen sahne #%d (Δ=%.2f) @ %.2fs → SUS: '%s'",
                                      matched_idx, dist, center, known_text[:40])
                             emitted_gaps.append((gs, ge))
+                            last_emitted_end = max(last_emitted_end, ge)
                             await context_ref.append(known_text)
                             continue
 
@@ -437,8 +444,8 @@ async def run(
                             wall_time=time.time(),
                         )
 
-                        # Backpressure
-                        if gap_queue.full():
+                        # Backpressure (sadece canlı modda eski boşluğu at; batch modda beklet)
+                        if realtime and gap_queue.full():
                             try:
                                 gap_queue.get_nowait()
                             except asyncio.QueueEmpty:
@@ -446,6 +453,7 @@ async def run(
 
                         await gap_queue.put(gap_item)
                         emitted_gaps.append((gs, ge))
+                        last_emitted_end = max(last_emitted_end, ge)
                         log.info("Boşluk → VLM: [%.2f-%.2f] (%.1fs), Δ_min=%.2f, first=%s",
                                  gs, ge, available, dist, is_first)
 
@@ -470,7 +478,8 @@ async def run(
                 None, _detect_speech_segments, audio_arr, config.AUDIO_SAMPLE_RATE,
             )
             speech_abs = [(s + win_start, e + win_start) for s, e in speech]
-            raw_gaps = _gaps_from_speech(speech_abs, win_start, win_end,
+            effective_start = max(win_start, last_emitted_end)
+            raw_gaps = _gaps_from_speech(speech_abs, effective_start, win_end,
                                           config.MIN_GAP_SEC)
             all_gaps = []
             for gs, ge in raw_gaps:
@@ -480,7 +489,7 @@ async def run(
             for gs, ge in all_gaps:
                 gap_dur = ge - gs
                 already = any(
-                    max(0, min(ge, eg[1]) - max(gs, eg[0])) >= gap_dur * 0.3
+                    max(0, min(ge, eg[1]) - max(gs, eg[0])) > 0.1
                     for eg in emitted_gaps
                 )
                 if already:

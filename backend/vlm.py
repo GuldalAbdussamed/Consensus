@@ -38,7 +38,7 @@ log = logging.getLogger("vlm")
 META_PATTERNS = [
     r"^bu (video |kare|sahne|görüntü|an)[a-zçğıöşü]*[,:\s]+",
     r"^(görme engelli|kullanıcı|izleyici)[a-zçğıöşü\s]*için[,:\s]+",
-    r"^(görüyoruz ki|görülmektedir ki|anlaşılan|bu karede|sahnede)[,:\s]+",
+    r"^(görüyoruz ki|görülmektedir ki|anlaşılan|bu karede|karede|görüntüde|videoda|sahnede)[,:\s]+",
     r"^(şimdi|bu anda|şu anda)[,:\s]+",
     r"^(görev|sahneyi tanıt|betimleme)[,:\s]+",
 ]
@@ -87,13 +87,19 @@ def is_too_weak(text: str) -> bool:
     return False
 
 
+STOPWORDS_TR = {
+    "bir", "ve", "ile", "bu", "şu", "o", "da", "de", "var", "olan",
+    "arka", "planda", "arkaplanda", "ön", "önde", "içinde", "üstünde",
+}
+
+
 def is_jaccard_repeat(new_text: str, prev_texts: list[str]) -> bool:
-    """Önceki betimlemelerle kelime kesişimi yüksek mi?"""
-    new_tokens = set(re.findall(r"\w+", new_text.lower()))
+    """Önceki betimlemelerle anlamlı kelime kesişimi yüksek mi?"""
+    new_tokens = set(re.findall(r"\w+", new_text.lower())) - STOPWORDS_TR
     if not new_tokens:
         return False
     for prev in prev_texts:
-        prev_tokens = set(re.findall(r"\w+", prev.lower()))
+        prev_tokens = set(re.findall(r"\w+", prev.lower())) - STOPWORDS_TR
         if not prev_tokens:
             continue
         overlap = len(new_tokens & prev_tokens) / max(len(new_tokens), len(prev_tokens))
@@ -254,6 +260,18 @@ async def run(
 
     async def process_item(gap: GapItem):
         async with semaphore:
+            # Kuyrukta beklerken önceki VLM çağrıları galeriyi/bağlamı güncellemiş olabilir
+            keyframe = gap.frames[len(gap.frames) // 2]
+            matched_idx, dist, known_text = await scene_gallery.match(keyframe)
+            if matched_idx is not None:
+                log.info("Bilinen sahne #%d (Δ=%.2f) @ %.2fs → SUS: '%s'",
+                         matched_idx, dist, gap.video_time_center, known_text[:40])
+                await context_ref.append(known_text)
+                return
+
+            gap.context = await context_ref.snapshot()
+            gap.is_first = (await scene_gallery.size()) == 0
+
             try:
                 cleaned, raw, latency = await _call_vlm(client, gap)
             except asyncio.TimeoutError:
